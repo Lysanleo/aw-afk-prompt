@@ -77,7 +77,8 @@ aw-afk-prompt daemon
 | Shortcut | Action |
 | :--- | :--- |
 | `Enter` / `Ctrl+Enter` | Submit current period (single / split) |
-| `Ctrl+S` | Toggle single / split timeline mode |
+| `Ctrl+S` | Toggle single / split timeline mode (drag handles or double-click bar to cut) |
+| `Alt+←` / `Alt+→` | Adjust focused split segment by ±5m (`Alt+Shift+←/→` for ±15m) |
 | `Alt+1` – `Alt+9` | Fill preset label |
 | `↑` / `↓` or `Ctrl+P` / `Ctrl+N` | Browse history messages |
 | `Ctrl+Up` / `Ctrl+Down` | Switch pending queue item |

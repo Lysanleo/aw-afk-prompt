@@ -75,7 +75,8 @@ aw-afk-prompt daemon
 | 快捷键 | 动作 |
 | :--- | :--- |
 | `Enter` / `Ctrl+Enter` | 提交当前时段（单段 / 拆分） |
-| `Ctrl+S` | 切换单段 / Split 时间条拆分 |
+| `Ctrl+S` | 切换单段 / Split 时间轴拆分（支持拖动手柄或双击时间条切分） |
+| `Alt+←` / `Alt+→` | 微调当前选中分段 ±5m（`Alt+Shift+←/→` 为 ±15m） |
 | `Alt+1` ～ `Alt+9` | 填入对应预设标签 |
 | `↑` / `↓` 或 `Ctrl+P` / `Ctrl+N` | 翻查历史记录 |
 | `Ctrl+Up` / `Ctrl+Down` | 切换待填队列项 |
