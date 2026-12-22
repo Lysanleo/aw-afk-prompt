@@ -1,15 +1,18 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Timelike, Utc};
 use cpui::{
-    App, Appearance, Color, CursorIcon, Font, Key, Keymap, Options, Rect, Sizing, Style, Ui, Window,
+    App, AppControl, Appearance, Color, CursorIcon, Font, Key, Keymap, Options, Rect, Sizing,
+    Style, Ui, Waker, Window,
 };
 
 use crate::aw::{AwClient, SplitPayload};
 use crate::config::Config;
-use crate::detect::{DetectedGap, scan_unfilled_gaps};
-use crate::seen::{SeenStore, write_snooze_minutes};
+use crate::detect::{DetectedGap, ScanResult, scan_unfilled_gaps};
+use crate::seen::{SeenStore, intervals_overlap_ratio, write_snooze_minutes};
 
 cpui::actions! {
     enum Cmd {
@@ -40,6 +43,17 @@ cpui::actions! {
 
 const SEGMENT_COLORS: [u32; 5] = [0x3b82f6, 0x10b981, 0xf59e0b, 0xec4899, 0x8b5cf6];
 const MAX_SEGMENTS: usize = 5;
+const AFK_AUTO_CLOSE_GRACE_SECS: u64 = 30;
+const MERGE_OVERLAP_THRESHOLD: f64 = 0.95;
+
+enum SyncCmd {
+    RefreshNow,
+}
+
+struct SyncWorker {
+    cmd_tx: mpsc::Sender<SyncCmd>,
+    res_rx: mpsc::Receiver<ScanResult>,
+}
 
 #[derive(Clone)]
 struct QueueEntry {
@@ -334,6 +348,7 @@ struct PromptUiApp {
     seen_store: SeenStore,
     prompt_bucket: String,
     queue: Vec<QueueEntry>,
+    next_entry_id: usize,
     selected: usize,
     focused_segment: usize,
     dragging_handle: Option<usize>,
@@ -341,10 +356,17 @@ struct PromptUiApp {
     history: Vec<String>,
     history_cursor: Option<usize>,
     scroll_to_selected: bool,
+    scroll_to_segment: Option<usize>,
     status: String,
     dark_mode: bool,
     dry_run: bool,
     snoozed: bool,
+    auto_closing: bool,
+    observed_active: bool,
+    last_window_focused: bool,
+    last_interaction: Instant,
+    afk_auto_close_grace: StdDuration,
+    sync_worker: Option<SyncWorker>,
     _lock: Option<UiLockGuard>,
 }
 
@@ -353,12 +375,14 @@ impl PromptUiApp {
         let client = AwClient::new(&config.server_url);
         let seen_store = SeenStore::load(config.resolved_seen_path());
         let scan = scan_unfilled_gaps(&client, &config, &seen_store, true)?;
+        let observed_active = !scan.currently_afk;
         let queue: Vec<QueueEntry> = scan
             .gaps
             .into_iter()
             .enumerate()
             .map(|(i, g)| QueueEntry::new(i + 1, g))
             .collect();
+        let next_entry_id = queue.len() + 1;
         let selected = queue.len().saturating_sub(1);
         let dark_mode = config.appearance != "light";
         let status = if dry_run {
@@ -378,6 +402,7 @@ impl PromptUiApp {
             seen_store,
             prompt_bucket: scan.buckets.prompt_bucket,
             queue,
+            next_entry_id,
             selected,
             focused_segment: 0,
             dragging_handle: None,
@@ -385,29 +410,227 @@ impl PromptUiApp {
             history: scan.history_messages,
             history_cursor: None,
             scroll_to_selected: true,
+            scroll_to_segment: None,
             status,
             dark_mode,
             dry_run,
             snoozed: false,
+            auto_closing: false,
+            observed_active,
+            last_window_focused: true,
+            last_interaction: Instant::now(),
+            afk_auto_close_grace: StdDuration::from_secs(AFK_AUTO_CLOSE_GRACE_SECS),
+            sync_worker: None,
             _lock: lock,
         })
     }
 
+    fn has_unsaved_edits(&self) -> bool {
+        self.dragging_handle.is_some()
+            || self.queue.iter().any(|e| {
+                !e.message.trim().is_empty()
+                    || e.split_mode
+                    || e.segment_descriptions.iter().any(|s| !s.trim().is_empty())
+            })
+    }
+
+    fn start_sync_worker(&mut self, waker: Waker) {
+        if self.dry_run || self.sync_worker.is_some() {
+            return;
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SyncCmd>();
+        let (res_tx, res_rx) = mpsc::channel::<ScanResult>();
+        let config = self.config.clone();
+        let seen_path = config.resolved_seen_path();
+        let interval = StdDuration::from_secs(config.poll_interval_seconds.max(3));
+
+        std::thread::spawn(move || {
+            let client = AwClient::new(&config.server_url);
+            while let Ok(SyncCmd::RefreshNow) | Err(mpsc::RecvTimeoutError::Timeout) =
+                cmd_rx.recv_timeout(interval)
+            {
+                while cmd_rx.try_recv().is_ok() {}
+                let seen = SeenStore::load(seen_path.clone());
+                if let Ok(scan) = scan_unfilled_gaps(&client, &config, &seen, true) {
+                    if res_tx.send(scan).is_err() {
+                        break;
+                    }
+                    waker.wake();
+                }
+            }
+        });
+
+        self.sync_worker = Some(SyncWorker { cmd_tx, res_rx });
+    }
+
+    fn request_background_refresh(&self) {
+        if let Some(worker) = &self.sync_worker {
+            let _ = worker.cmd_tx.send(SyncCmd::RefreshNow);
+        }
+    }
+
+    fn note_user_interaction(&mut self, ui: &Ui<'_>) {
+        let inp = ui.input();
+        if inp.pressed
+            || inp.secondary
+            || inp.scroll != 0.0
+            || inp.scroll_x != 0.0
+            || !inp.keys.is_empty()
+            || !inp.shortcuts.is_empty()
+            || !inp.text.is_empty()
+        {
+            self.last_interaction = Instant::now();
+        }
+    }
+
+    fn merge_scan_result(&mut self, scan: ScanResult) -> (usize, usize) {
+        let local_seen = self.seen_store.intervals();
+        let prev_selected_id = self.queue.get(self.selected).map(|e| e.id);
+        let prev_len = self.queue.len();
+        let mut old_entries: Vec<Option<QueueEntry>> = self.queue.drain(..).map(Some).collect();
+        let mut new_queue = Vec::with_capacity(scan.gaps.len());
+        let mut added = 0usize;
+
+        for gap in scan.gaps {
+            let gap_end = gap.end();
+            // Never resurrect a gap already resolved locally in this session while a
+            // background scan was in flight.
+            if !self.dry_run
+                && local_seen.iter().any(|&(s, e)| {
+                    intervals_overlap_ratio(s, e, gap.start, gap_end) > MERGE_OVERLAP_THRESHOLD
+                })
+            {
+                continue;
+            }
+
+            let matched = old_entries.iter_mut().find_map(|slot| {
+                let existing = slot.as_ref()?;
+                let overlap = intervals_overlap_ratio(
+                    existing.gap.start,
+                    existing.gap.end(),
+                    gap.start,
+                    gap_end,
+                );
+                if overlap > MERGE_OVERLAP_THRESHOLD {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+
+            if let Some(mut entry) = matched {
+                let untouched = entry.message.trim().is_empty()
+                    && !entry.split_mode
+                    && entry
+                        .segment_descriptions
+                        .iter()
+                        .all(|s| s.trim().is_empty());
+                if untouched {
+                    entry.total_minutes = ((gap.duration_secs / 60.0).round() as u32).max(1);
+                    entry.gap = gap;
+                }
+                new_queue.push(entry);
+            } else {
+                let id = self.next_entry_id;
+                self.next_entry_id += 1;
+                new_queue.push(QueueEntry::new(id, gap));
+                added += 1;
+            }
+        }
+
+        let kept = new_queue.len() - added;
+        let removed = prev_len.saturating_sub(kept);
+        self.queue = new_queue;
+
+        if let Some(sel_id) = prev_selected_id
+            && let Some(pos) = self.queue.iter().position(|e| e.id == sel_id)
+        {
+            self.selected = pos;
+        } else {
+            self.selected = self.queue.len().saturating_sub(1);
+            self.focused_segment = 0;
+            self.dragging_handle = None;
+            self.history_cursor = None;
+            self.scroll_to_selected = true;
+            self.scroll_to_segment = None;
+        }
+
+        if self.history_cursor.is_none() {
+            for msg in scan.history_messages {
+                if !self.history.iter().any(|h| h == &msg) {
+                    self.history.push(msg);
+                }
+            }
+        }
+
+        (added, removed)
+    }
+
+    /// Drains any completed background scans. Returns `true` if the UI should auto-close
+    /// (without snoozing) because the user went AFK with no unsaved edits.
+    fn apply_background_sync(&mut self) -> bool {
+        let mut latest: Option<ScanResult> = None;
+        if let Some(worker) = &self.sync_worker {
+            while let Ok(scan) = worker.res_rx.try_recv() {
+                latest = Some(scan);
+            }
+        }
+
+        let Some(scan) = latest else {
+            return false;
+        };
+
+        if !scan.currently_afk {
+            self.observed_active = true;
+        } else if self.observed_active
+            && !self.has_unsaved_edits()
+            && self.last_interaction.elapsed() >= self.afk_auto_close_grace
+        {
+            self.auto_closing = true;
+            return true;
+        }
+
+        let (added, removed) = self.merge_scan_result(scan);
+        if added > 0 {
+            self.status = format!(
+                "已同步：共 {} 条待填时段（新增 {} 条）",
+                self.queue.len(),
+                added
+            );
+        } else if removed > 0 {
+            self.status = format!("已同步：共 {} 条待填时段", self.queue.len());
+        }
+        false
+    }
+
+    fn finish_or_quit(&mut self, ui: &mut Ui<'_>) {
+        if !self.queue.is_empty() {
+            return;
+        }
+        if !self.dry_run {
+            let seen = SeenStore::load(self.config.resolved_seen_path());
+            if let Ok(scan) = scan_unfilled_gaps(&self.client, &self.config, &seen, true) {
+                let (added, _) = self.merge_scan_result(scan);
+                if !self.queue.is_empty() {
+                    self.selected = self.queue.len().saturating_sub(1);
+                    self.scroll_to_selected = true;
+                    self.status =
+                        format!("发现 {} 条待填时段（新增 {} 条）", self.queue.len(), added);
+                    return;
+                }
+            }
+        }
+        ui.quit();
+    }
+
     fn reload_queue(&mut self) {
+        if !self.dry_run {
+            self.seen_store = SeenStore::load(self.config.resolved_seen_path());
+        }
         match scan_unfilled_gaps(&self.client, &self.config, &self.seen_store, true) {
             Ok(scan) => {
-                self.queue = scan
-                    .gaps
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, g)| QueueEntry::new(i + 1, g))
-                    .collect();
-                self.selected = self.queue.len().saturating_sub(1);
-                self.focused_segment = 0;
-                self.dragging_handle = None;
-                self.history = scan.history_messages;
-                self.history_cursor = None;
-                self.scroll_to_selected = true;
+                self.observed_active |= !scan.currently_afk;
+                self.merge_scan_result(scan);
                 self.status = format!("已刷新：共 {} 条待填时段", self.queue.len());
             }
             Err(e) => {
@@ -535,9 +758,7 @@ impl PromptUiApp {
         }
 
         self.remove_selected();
-        if self.queue.is_empty() {
-            ui.quit();
-        }
+        self.finish_or_quit(ui);
     }
 
     fn mark_unknown(&mut self, ui: &mut Ui<'_>) {
@@ -565,9 +786,7 @@ impl PromptUiApp {
         }
         self.status = format!("已标为 UNKNOWN：{}", entry.time_range_str());
         self.remove_selected();
-        if self.queue.is_empty() {
-            ui.quit();
-        }
+        self.finish_or_quit(ui);
     }
 
     fn ignore_current(&mut self, ui: &mut Ui<'_>) {
@@ -582,9 +801,7 @@ impl PromptUiApp {
         }
         self.status = format!("已本地忽略：{}", entry.time_range_str());
         self.remove_selected();
-        if self.queue.is_empty() {
-            ui.quit();
-        }
+        self.finish_or_quit(ui);
     }
 
     fn mark_all_unknown(&mut self, ui: &mut Ui<'_>) {
@@ -616,9 +833,7 @@ impl PromptUiApp {
         }
         self.queue = failed;
         self.selected = 0;
-        if self.queue.is_empty() {
-            ui.quit();
-        }
+        self.finish_or_quit(ui);
     }
 
     fn snooze(&mut self, minutes: i64, ui: &mut Ui<'_>) {
@@ -749,8 +964,21 @@ impl PromptUiApp {
 }
 
 impl App for PromptUiApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if !self.dry_run {
+            self.start_sync_worker(app.waker());
+            if self.apply_background_sync() {
+                app.quit();
+                return;
+            }
+        }
+        if app.windows().is_empty() {
+            app.quit();
+        }
+    }
+
     fn close_requested(&mut self, _window: Window) -> bool {
-        if !self.queue.is_empty() && !self.snoozed && !self.dry_run {
+        if !self.queue.is_empty() && !self.snoozed && !self.auto_closing && !self.dry_run {
             self.snoozed = true;
             write_snooze_minutes(&self.config.resolved_snooze_path(), 10);
         }
@@ -758,6 +986,19 @@ impl App for PromptUiApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.note_user_interaction(ui);
+        if !self.dry_run {
+            self.start_sync_worker(ui.waker());
+            let focused = ui.window_focused();
+            if focused && !self.last_window_focused {
+                self.request_background_refresh();
+            }
+            self.last_window_focused = focused;
+            if self.apply_background_sync() {
+                ui.quit();
+                return;
+            }
+        }
         self.handle_actions(ui);
         let theme = ui.theme();
 
@@ -944,486 +1185,634 @@ impl App for PromptUiApp {
                                 )
                             };
 
-                            ui.container(Style::row().w_fill().justify_between())
-                                .children(|ui| {
-                                    ui.container(Style::column().gap(2)).children(|ui| {
-                                        ui.heading(&range_str);
-                                        ui.text(format!(
-                                            "离开时长 {} · {}",
-                                            fmt_duration(total_mins),
-                                            age_hint
-                                        ))
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground);
-                                    });
-                                    let split_label = if is_split {
-                                        "返回单段"
-                                    } else {
-                                        "拆分时段"
-                                    };
-                                    ui.button(split_label)
-                                        .outline()
-                                        .small()
-                                        .action(Cmd::ToggleSplit);
-                                });
+                            let mut submitted_single = false;
 
-                            // Presets row
-                            let presets = self.config.presets.clone();
-                            ui.container(Style::row().w_fill().gap(6)).children(|ui| {
-                                for (idx, preset) in presets.iter().take(9).enumerate() {
-                                    if ui
-                                        .button(format!("{} {}", idx + 1, preset))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        self.apply_preset(idx);
-                                    }
-                                }
-                            });
-
-                            ui.separator();
-
-                            if !is_split {
-                                ui.text("这段时间你在做什么？（回车提交，↑/↓ 翻查历史）")
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground);
-                                let submitted = ui.key(("single-input", entry_id), |ui| {
-                                    let entry = &mut self.queue[self.selected];
-                                    ui.text_input(&mut entry.message)
-                                        .placeholder("输入活动内容，或按 Alt+1..5 选择预设...")
-                                        .autofocus()
-                                        .w_fill()
-                                        .submitted()
-                                });
-                                if submitted {
-                                    self.submit_current(ui);
-                                    return;
-                                }
-                            } else {
-                                // Timeline toolbar: drag hint + snap selector (default 1m)
-                                ui.container(Style::row().w_fill().justify_between())
+                            ui.key(("editor-scroll", entry_id), |ui| {
+                                ui.scroll()
+                                    .w_fill()
+                                    .h_fill()
+                                    .gap(12)
+                                    .scrollbar_gutter()
                                     .children(|ui| {
-                                        ui.text("拖动手柄调边界 · 双击时间条切分")
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground);
-                                        ui.container(Style::row().gap(4)).children(|ui| {
-                                            ui.text("吸附:")
+                                        ui.container(Style::row().w_fill().justify_between())
+                                            .children(|ui| {
+                                                ui.container(Style::column().gap(2)).children(
+                                                    |ui| {
+                                                        ui.heading(&range_str);
+                                                        ui.text(format!(
+                                                            "离开时长 {} · {}",
+                                                            fmt_duration(total_mins),
+                                                            age_hint
+                                                        ))
+                                                        .text_sm()
+                                                        .text_color(theme.muted_foreground);
+                                                    },
+                                                );
+                                                let split_label = if is_split {
+                                                    "返回单段"
+                                                } else {
+                                                    "拆分时段"
+                                                };
+                                                ui.button(split_label)
+                                                    .outline()
+                                                    .small()
+                                                    .action(Cmd::ToggleSplit);
+                                            });
+
+                                        // Presets row
+                                        let presets = self.config.presets.clone();
+                                        ui.container(Style::row().w_fill().gap(6).flex_wrap())
+                                            .children(|ui| {
+                                                for (idx, preset) in
+                                                    presets.iter().take(9).enumerate()
+                                                {
+                                                    if ui
+                                                        .button(format!("{} {}", idx + 1, preset))
+                                                        .outline()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        self.apply_preset(idx);
+                                                    }
+                                                }
+                                            });
+
+                                        ui.separator();
+
+                                        if !is_split {
+                                            ui.text("这段时间你在做什么？（回车提交，↑/↓ 翻查历史）")
                                                 .text_sm()
                                                 .text_color(theme.muted_foreground);
-                                            for step in [1_u32, 5, 15] {
-                                                let label = format!("{step}m");
-                                                let active = self.snap_minutes == step;
-                                                let clicked = if active {
-                                                    ui.button(&label).primary().small().clicked()
-                                                } else {
-                                                    ui.button(&label).ghost().small().clicked()
-                                                };
-                                                if clicked {
-                                                    self.snap_minutes = step;
+                                            let submitted =
+                                                ui.key(("single-input", entry_id), |ui| {
+                                                    let entry = &mut self.queue[self.selected];
+                                                    ui.text_input(&mut entry.message)
+                                                        .placeholder(
+                                                            "输入活动内容，或按 Alt+1..5 选择预设...",
+                                                        )
+                                                        .autofocus()
+                                                        .w_fill()
+                                                        .submitted()
+                                                });
+                                            if submitted {
+                                                submitted_single = true;
+                                            }
+                                        } else {
+                                            // Timeline toolbar: drag hint + snap selector (default 1m)
+                                            ui.container(Style::row().w_fill().justify_between())
+                                                .children(|ui| {
+                                                    ui.text("拖动手柄调边界 · 双击时间条切分")
+                                                        .text_sm()
+                                                        .text_color(theme.muted_foreground);
+                                                    ui.container(Style::row().gap(4)).children(
+                                                        |ui| {
+                                                            ui.text("吸附:")
+                                                                .text_sm()
+                                                                .text_color(theme.muted_foreground);
+                                                            for step in [1_u32, 5, 15] {
+                                                                let label = format!("{step}m");
+                                                                let active =
+                                                                    self.snap_minutes == step;
+                                                                let clicked = if active {
+                                                                    ui.button(&label)
+                                                                        .primary()
+                                                                        .small()
+                                                                        .clicked()
+                                                                } else {
+                                                                    ui.button(&label)
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .clicked()
+                                                                };
+                                                                if clicked {
+                                                                    self.snap_minutes = step;
+                                                                    self.status = format!(
+                                                                        "拖动吸附设为 {step}m（按住 Shift 临时 1m 精细）"
+                                                                    );
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                });
+
+                                            // Interactive draggable timeline canvas
+                                            let (
+                                                bar_durs,
+                                                bar_splits,
+                                                bar_bounds,
+                                                bar_titles,
+                                                tick_labels,
+                                            ) = {
+                                                let e = &self.queue[self.selected];
+                                                let bounds = e.bounds();
+                                                let ticks: Vec<(u32, String)> = bounds
+                                                    .iter()
+                                                    .map(|&off| (off, e.boundary_clock_str(off)))
+                                                    .collect();
+                                                (
+                                                    e.segment_durations(),
+                                                    e.splits.clone(),
+                                                    bounds,
+                                                    e.segment_descriptions.clone(),
+                                                    ticks,
+                                                )
+                                            };
+                                            let total = total_mins.max(1) as f32;
+                                            let focused_seg = self
+                                                .focused_segment
+                                                .min(bar_durs.len().saturating_sub(1));
+                                            let active_drag = self.dragging_handle;
+
+                                            let paint_durs = bar_durs.clone();
+                                            let paint_splits = bar_splits.clone();
+                                            let paint_titles = bar_titles.clone();
+                                            let paint_ticks = tick_labels.clone();
+
+                                            let canvas_resp =
+                                                ui.canvas(Sizing::FILL, 56).paint(move |p| {
+                                                    let (w, _h) = p.size();
+                                                    if w <= 1.0 {
+                                                        return;
+                                                    }
+                                                    let bar_y = 4.0_f32;
+                                                    let bar_h = 32.0_f32;
+                                                    let font_sm = Font::ui(11.0);
+                                                    let font_xs = Font::ui(10.0);
+                                                    let white = Color::hex(0xffffff);
+                                                    let muted_fg = p.theme().muted_foreground;
+                                                    let fg = p.theme().foreground;
+
+                                                    // Colored segments
+                                                    let mut x = 0.0_f32;
+                                                    for (i, &mins) in paint_durs.iter().enumerate() {
+                                                        let seg_w =
+                                                            (w * (mins as f32 / total)).max(2.0);
+                                                        let color = Color::hex(
+                                                            SEGMENT_COLORS
+                                                                [i % SEGMENT_COLORS.len()],
+                                                        );
+                                                        p.rounded(
+                                                            Rect::new(
+                                                                x,
+                                                                bar_y,
+                                                                (seg_w - 1.5).max(2.0),
+                                                                bar_h,
+                                                            ),
+                                                            5.0,
+                                                            color,
+                                                        );
+                                                        if i == focused_seg {
+                                                            p.rounded(
+                                                                Rect::new(
+                                                                    x + 1.0,
+                                                                    bar_y + 1.0,
+                                                                    (seg_w - 3.5).max(1.0),
+                                                                    2.5,
+                                                                ),
+                                                                1.5,
+                                                                white.alpha(0.85),
+                                                            );
+                                                        }
+                                                        let dur_text = fmt_duration(mins);
+                                                        let title = paint_titles
+                                                            .get(i)
+                                                            .map(String::as_str)
+                                                            .unwrap_or("")
+                                                            .trim();
+                                                        let label = if !title.is_empty()
+                                                            && seg_w >= 86.0
+                                                        {
+                                                            format!("{title} · {dur_text}")
+                                                        } else {
+                                                            dur_text
+                                                        };
+                                                        let tw = p.measure(font_sm, &label);
+                                                        if tw + 10.0 <= seg_w {
+                                                            let tx = x + (seg_w - tw) * 0.5;
+                                                            let ty = bar_y + (bar_h - 14.0) * 0.5;
+                                                            p.text(
+                                                                font_sm,
+                                                                (tx, ty),
+                                                                &label,
+                                                                white,
+                                                            );
+                                                        }
+                                                        x += seg_w;
+                                                    }
+
+                                                    // Draggable boundary handles
+                                                    for (k, &split_off) in
+                                                        paint_splits.iter().enumerate()
+                                                    {
+                                                        let hx = w * (split_off as f32 / total);
+                                                        let is_drag = active_drag == Some(k);
+                                                        let grip_w = if is_drag { 8.0 } else { 6.0 };
+                                                        let grip_h =
+                                                            if is_drag { 38.0 } else { 34.0 };
+                                                        let grip_y = bar_y + (bar_h - grip_h) * 0.5;
+                                                        p.rounded(
+                                                            Rect::new(
+                                                                hx - grip_w * 0.5 - 1.0,
+                                                                grip_y - 1.0,
+                                                                grip_w + 2.0,
+                                                                grip_h + 2.0,
+                                                            ),
+                                                            4.0,
+                                                            Color::hex(0x0f172a),
+                                                        );
+                                                        let grip_col = if is_drag {
+                                                            Color::hex(0x60a5fa)
+                                                        } else {
+                                                            Color::hex(0xf8fafc)
+                                                        };
+                                                        p.rounded(
+                                                            Rect::new(
+                                                                hx - grip_w * 0.5,
+                                                                grip_y,
+                                                                grip_w,
+                                                                grip_h,
+                                                            ),
+                                                            3.0,
+                                                            grip_col,
+                                                        );
+                                                    }
+
+                                                    // Bottom time axis labels (avoid overlap)
+                                                    let tick_y = bar_y + bar_h + 6.0;
+                                                    let mut last_right = -100.0_f32;
+                                                    let last_idx =
+                                                        paint_ticks.len().saturating_sub(1);
+                                                    for (idx, (off, label)) in
+                                                        paint_ticks.iter().enumerate()
+                                                    {
+                                                        let tw = p.measure(font_xs, label);
+                                                        let raw_x = w * (*off as f32 / total);
+                                                        let tx = if idx == 0 {
+                                                            0.0
+                                                        } else if idx == last_idx {
+                                                            (w - tw).max(0.0)
+                                                        } else {
+                                                            (raw_x - tw * 0.5)
+                                                                .clamp(0.0, (w - tw).max(0.0))
+                                                        };
+                                                        if idx == last_idx && tx < last_right + 4.0
+                                                        {
+                                                            continue;
+                                                        }
+                                                        if idx > 0 && tx < last_right + 4.0 {
+                                                            continue;
+                                                        }
+                                                        let col = if idx > 0 && idx < last_idx {
+                                                            fg
+                                                        } else {
+                                                            muted_fg
+                                                        };
+                                                        p.text(font_xs, (tx, tick_y), label, col);
+                                                        last_right = tx + tw;
+                                                    }
+                                                });
+                                            ui.grab(&canvas_resp);
+
+                                            // Handle canvas pointer interactions
+                                            let rect = canvas_resp.rect();
+                                            let ptr = ui.pointer();
+                                            let hit_handle = |px: f32| -> Option<usize> {
+                                                if rect.w <= 1.0 {
+                                                    return None;
+                                                }
+                                                let rel_x = px - rect.x;
+                                                bar_splits
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter_map(|(k, &off)| {
+                                                        let hx = rect.w * (off as f32 / total);
+                                                        let dist = (rel_x - hx).abs();
+                                                        (dist <= 11.0).then_some((k, dist))
+                                                    })
+                                                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                                                    .map(|(k, _)| k)
+                                            };
+
+                                            if self.dragging_handle.is_some()
+                                                || (canvas_resp.hovered()
+                                                    && ptr.is_some_and(|(px, _)| {
+                                                        hit_handle(px).is_some()
+                                                    }))
+                                            {
+                                                ui.set_cursor(CursorIcon::ResizeHorizontal);
+                                            }
+
+                                            if canvas_resp.pressed()
+                                                && let Some((px, _)) = ptr
+                                            {
+                                                if self.dragging_handle.is_none()
+                                                    && let Some(k) = hit_handle(px)
+                                                {
+                                                    self.dragging_handle = Some(k);
+                                                    self.focused_segment = k;
+                                                }
+                                                if let Some(k) = self.dragging_handle
+                                                    && rect.w > 1.0
+                                                {
+                                                    let ratio =
+                                                        ((px - rect.x) / rect.w).clamp(0.0, 1.0);
+                                                    let raw_off = (ratio * total).round() as i64;
+                                                    let eff_snap = if ui.input().shift {
+                                                        1
+                                                    } else {
+                                                        self.snap_minutes
+                                                    };
+                                                    let entry = &mut self.queue[self.selected];
+                                                    let snapped =
+                                                        entry.snap_offset(raw_off, eff_snap);
+                                                    entry.move_boundary(k, snapped);
+                                                    let durs = entry.segment_durations();
+                                                    let split_off = entry.splits[k];
+                                                    let clk = entry.boundary_clock_str(split_off);
                                                     self.status = format!(
-                                                        "拖动吸附设为 {step}m（按住 Shift 临时 1m 精细）"
+                                                        "切分点 {}：{}（左 {} / 右 {}）",
+                                                        k + 1,
+                                                        clk,
+                                                        fmt_duration(durs[k]),
+                                                        fmt_duration(durs[k + 1])
                                                     );
                                                 }
                                             }
-                                        });
-                                    });
 
-                                // Interactive draggable timeline canvas
-                                let (
-                                    bar_durs,
-                                    bar_splits,
-                                    bar_bounds,
-                                    bar_titles,
-                                    tick_labels,
-                                ) = {
-                                    let e = &self.queue[self.selected];
-                                    let bounds = e.bounds();
-                                    let ticks: Vec<(u32, String)> = bounds
-                                        .iter()
-                                        .map(|&off| (off, e.boundary_clock_str(off)))
-                                        .collect();
-                                    (
-                                        e.segment_durations(),
-                                        e.splits.clone(),
-                                        bounds,
-                                        e.segment_descriptions.clone(),
-                                        ticks,
-                                    )
-                                };
-                                let total = total_mins.max(1) as f32;
-                                let focused_seg = self
-                                    .focused_segment
-                                    .min(bar_durs.len().saturating_sub(1));
-                                let active_drag = self.dragging_handle;
+                                            if canvas_resp.released() || !ui.input().down {
+                                                self.dragging_handle = None;
+                                            }
 
-                                let paint_durs = bar_durs.clone();
-                                let paint_splits = bar_splits.clone();
-                                let paint_titles = bar_titles.clone();
-                                let paint_ticks = tick_labels.clone();
-
-                                let canvas_resp = ui.canvas(Sizing::FILL, 56).paint(move |p| {
-                                    let (w, _h) = p.size();
-                                    if w <= 1.0 {
-                                        return;
-                                    }
-                                    let bar_y = 4.0_f32;
-                                    let bar_h = 32.0_f32;
-                                    let font_sm = Font::ui(11.0);
-                                    let font_xs = Font::ui(10.0);
-                                    let white = Color::hex(0xffffff);
-                                    let muted_fg = p.theme().muted_foreground;
-                                    let fg = p.theme().foreground;
-
-                                    // Colored segments
-                                    let mut x = 0.0_f32;
-                                    for (i, &mins) in paint_durs.iter().enumerate() {
-                                        let seg_w = (w * (mins as f32 / total)).max(2.0);
-                                        let color =
-                                            Color::hex(SEGMENT_COLORS[i % SEGMENT_COLORS.len()]);
-                                        p.rounded(
-                                            Rect::new(x, bar_y, (seg_w - 1.5).max(2.0), bar_h),
-                                            5.0,
-                                            color,
-                                        );
-                                        if i == focused_seg {
-                                            p.rounded(
-                                                Rect::new(
-                                                    x + 1.0,
-                                                    bar_y + 1.0,
-                                                    (seg_w - 3.5).max(1.0),
-                                                    2.5,
-                                                ),
-                                                1.5,
-                                                white.alpha(0.85),
-                                            );
-                                        }
-                                        let dur_text = fmt_duration(mins);
-                                        let title = paint_titles
-                                            .get(i)
-                                            .map(String::as_str)
-                                            .unwrap_or("")
-                                            .trim();
-                                        let label = if !title.is_empty() && seg_w >= 86.0 {
-                                            format!("{title} · {dur_text}")
-                                        } else {
-                                            dur_text
-                                        };
-                                        let tw = p.measure(font_sm, &label);
-                                        if tw + 10.0 <= seg_w {
-                                            let tx = x + (seg_w - tw) * 0.5;
-                                            let ty = bar_y + (bar_h - 14.0) * 0.5;
-                                            p.text(font_sm, (tx, ty), &label, white);
-                                        }
-                                        x += seg_w;
-                                    }
-
-                                    // Draggable boundary handles
-                                    for (k, &split_off) in paint_splits.iter().enumerate() {
-                                        let hx = w * (split_off as f32 / total);
-                                        let is_drag = active_drag == Some(k);
-                                        let grip_w = if is_drag { 8.0 } else { 6.0 };
-                                        let grip_h = if is_drag { 38.0 } else { 34.0 };
-                                        let grip_y = bar_y + (bar_h - grip_h) * 0.5;
-                                        p.rounded(
-                                            Rect::new(
-                                                hx - grip_w * 0.5 - 1.0,
-                                                grip_y - 1.0,
-                                                grip_w + 2.0,
-                                                grip_h + 2.0,
-                                            ),
-                                            4.0,
-                                            Color::hex(0x0f172a),
-                                        );
-                                        let grip_col = if is_drag {
-                                            Color::hex(0x60a5fa)
-                                        } else {
-                                            Color::hex(0xf8fafc)
-                                        };
-                                        p.rounded(
-                                            Rect::new(hx - grip_w * 0.5, grip_y, grip_w, grip_h),
-                                            3.0,
-                                            grip_col,
-                                        );
-                                    }
-
-                                    // Bottom time axis labels (avoid overlap)
-                                    let tick_y = bar_y + bar_h + 6.0;
-                                    let mut last_right = -100.0_f32;
-                                    let last_idx = paint_ticks.len().saturating_sub(1);
-                                    for (idx, (off, label)) in paint_ticks.iter().enumerate() {
-                                        let tw = p.measure(font_xs, label);
-                                        let raw_x = w * (*off as f32 / total);
-                                        let tx = if idx == 0 {
-                                            0.0
-                                        } else if idx == last_idx {
-                                            (w - tw).max(0.0)
-                                        } else {
-                                            (raw_x - tw * 0.5).clamp(0.0, (w - tw).max(0.0))
-                                        };
-                                        if idx == last_idx && tx < last_right + 4.0 {
-                                            continue;
-                                        }
-                                        if idx > 0 && tx < last_right + 4.0 {
-                                            continue;
-                                        }
-                                        let col = if idx > 0 && idx < last_idx {
-                                            fg
-                                        } else {
-                                            muted_fg
-                                        };
-                                        p.text(font_xs, (tx, tick_y), label, col);
-                                        last_right = tx + tw;
-                                    }
-                                });
-                                ui.grab(&canvas_resp);
-
-                                // Handle canvas pointer interactions
-                                let rect = canvas_resp.rect();
-                                let ptr = ui.pointer();
-                                let hit_handle = |px: f32| -> Option<usize> {
-                                    if rect.w <= 1.0 {
-                                        return None;
-                                    }
-                                    let rel_x = px - rect.x;
-                                    bar_splits
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(k, &off)| {
-                                            let hx = rect.w * (off as f32 / total);
-                                            let dist = (rel_x - hx).abs();
-                                            (dist <= 11.0).then_some((k, dist))
-                                        })
-                                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                                        .map(|(k, _)| k)
-                                };
-
-                                if self.dragging_handle.is_some()
-                                    || (canvas_resp.hovered()
-                                        && ptr.is_some_and(|(px, _)| hit_handle(px).is_some()))
-                                {
-                                    ui.set_cursor(CursorIcon::ResizeHorizontal);
-                                }
-
-                                if canvas_resp.pressed()
-                                    && let Some((px, _)) = ptr
-                                {
-                                    if self.dragging_handle.is_none()
-                                        && let Some(k) = hit_handle(px)
-                                    {
-                                        self.dragging_handle = Some(k);
-                                        self.focused_segment = k;
-                                    }
-                                    if let Some(k) = self.dragging_handle
-                                        && rect.w > 1.0
-                                    {
-                                        let ratio = ((px - rect.x) / rect.w).clamp(0.0, 1.0);
-                                        let raw_off = (ratio * total).round() as i64;
-                                        let eff_snap = if ui.input().shift {
-                                            1
-                                        } else {
-                                            self.snap_minutes
-                                        };
-                                        let entry = &mut self.queue[self.selected];
-                                        let snapped = entry.snap_offset(raw_off, eff_snap);
-                                        entry.move_boundary(k, snapped);
-                                        let durs = entry.segment_durations();
-                                        let split_off = entry.splits[k];
-                                        let clk = entry.boundary_clock_str(split_off);
-                                        self.status = format!(
-                                            "切分点 {}：{}（左 {} / 右 {}）",
-                                            k + 1,
-                                            clk,
-                                            fmt_duration(durs[k]),
-                                            fmt_duration(durs[k + 1])
-                                        );
-                                    }
-                                }
-
-                                if canvas_resp.released() || !ui.input().down {
-                                    self.dragging_handle = None;
-                                }
-
-                                if canvas_resp.double_clicked()
-                                    && let Some((px, _)) = ptr
-                                    && rect.w > 1.0
-                                    && hit_handle(px).is_none()
-                                {
-                                    let ratio = ((px - rect.x) / rect.w).clamp(0.0, 1.0);
-                                    let raw_off = (ratio * total).round() as i64;
-                                    let eff_snap = if ui.input().shift {
-                                        1
-                                    } else {
-                                        self.snap_minutes
-                                    };
-                                    let entry = &mut self.queue[self.selected];
-                                    let snapped = entry
-                                        .snap_offset(raw_off, eff_snap)
-                                        .clamp(1, (total_mins.saturating_sub(1)) as i64)
-                                        as u32;
-                                    if let Some(new_idx) = entry.split_at_offset(snapped) {
-                                        self.focused_segment = new_idx;
-                                        let clk = entry.boundary_clock_str(snapped);
-                                        self.status = format!("已在 {clk} 处切分");
-                                    } else {
-                                        self.status =
-                                            format!("最多支持 {MAX_SEGMENTS} 段，或该位置无法再分");
-                                    }
-                                } else if canvas_resp.clicked()
-                                    && self.dragging_handle.is_none()
-                                    && let Some((px, _)) = ptr
-                                    && rect.w > 1.0
-                                    && hit_handle(px).is_none()
-                                {
-                                    let ratio = ((px - rect.x) / rect.w).clamp(0.0, 1.0);
-                                    let off = (ratio * total).round() as u32;
-                                    if let Some(seg_idx) = bar_bounds
-                                        .windows(2)
-                                        .position(|w| off >= w[0] && off <= w[1])
-                                    {
-                                        self.focused_segment = seg_idx;
-                                    }
-                                }
-
-                                // Segment editor rows with [h] [m] dual inputs + ±5/±15 steppers
-                                let ranges = self.queue[self.selected].segment_ranges();
-                                let durs = self.queue[self.selected].segment_durations();
-                                let seg_count = durs.len();
-                                let show_hours = total_mins >= 60;
-                                let mut set_dur: Option<(usize, i64)> = None;
-                                let mut delta_dur: Option<(usize, i64)> = None;
-                                let mut remove_idx: Option<usize> = None;
-
-                                for (i, seg_range) in ranges.iter().enumerate().take(seg_count) {
-                                    let dur = durs[i];
-                                    let is_focused = i == self.focused_segment;
-                                    let seg_color =
-                                        Color::hex(SEGMENT_COLORS[i % SEGMENT_COLORS.len()]);
-                                    let mut row_style = Style::row()
-                                        .w_fill()
-                                        .gap(6)
-                                        .p(4)
-                                        .rounded(6);
-                                    if is_focused {
-                                        row_style = row_style
-                                            .bg(theme.muted)
-                                            .border(1, theme.border);
-                                    }
-
-                                    ui.key(("seg", entry_id, i), |ui| {
-                                        ui.container(row_style).children(|ui| {
-                                            ui.canvas(8, 20).paint(move |p| {
-                                                p.rounded(Rect::new(0.0, 4.0, 6.0, 12.0), 3.0, seg_color);
-                                            });
-                                            ui.badge(seg_range);
-
-                                            let desc_resp = {
+                                            if canvas_resp.double_clicked()
+                                                && let Some((px, _)) = ptr
+                                                && rect.w > 1.0
+                                                && hit_handle(px).is_none()
+                                            {
+                                                let ratio =
+                                                    ((px - rect.x) / rect.w).clamp(0.0, 1.0);
+                                                let raw_off = (ratio * total).round() as i64;
+                                                let eff_snap = if ui.input().shift {
+                                                    1
+                                                } else {
+                                                    self.snap_minutes
+                                                };
                                                 let entry = &mut self.queue[self.selected];
-                                                ui.text_input(&mut entry.segment_descriptions[i])
-                                                    .placeholder(format!("第 {} 段活动", i + 1))
+                                                let snapped = entry
+                                                    .snap_offset(raw_off, eff_snap)
+                                                    .clamp(1, (total_mins.saturating_sub(1)) as i64)
+                                                    as u32;
+                                                if let Some(new_idx) = entry.split_at_offset(snapped)
+                                                {
+                                                    self.focused_segment = new_idx;
+                                                    self.scroll_to_segment = Some(new_idx);
+                                                    let clk = entry.boundary_clock_str(snapped);
+                                                    self.status = format!("已在 {clk} 处切分");
+                                                } else {
+                                                    self.status = format!(
+                                                        "最多支持 {MAX_SEGMENTS} 段，或该位置无法再分"
+                                                    );
+                                                }
+                                            } else if canvas_resp.clicked()
+                                                && self.dragging_handle.is_none()
+                                                && let Some((px, _)) = ptr
+                                                && rect.w > 1.0
+                                                && hit_handle(px).is_none()
+                                            {
+                                                let ratio =
+                                                    ((px - rect.x) / rect.w).clamp(0.0, 1.0);
+                                                let off = (ratio * total).round() as u32;
+                                                if let Some(seg_idx) = bar_bounds
+                                                    .windows(2)
+                                                    .position(|w| off >= w[0] && off <= w[1])
+                                                {
+                                                    self.focused_segment = seg_idx;
+                                                }
+                                            }
+
+                                            // Segment editor rows with [h] [m] dual inputs + ±5/±15 steppers
+                                            let ranges =
+                                                self.queue[self.selected].segment_ranges();
+                                            let durs =
+                                                self.queue[self.selected].segment_durations();
+                                            let seg_count = durs.len();
+                                            let show_hours = total_mins >= 60;
+                                            let mut set_dur: Option<(usize, i64)> = None;
+                                            let mut delta_dur: Option<(usize, i64)> = None;
+                                            let mut remove_idx: Option<usize> = None;
+
+                                            for (i, seg_range) in
+                                                ranges.iter().enumerate().take(seg_count)
+                                            {
+                                                let dur = durs[i];
+                                                let is_focused = i == self.focused_segment;
+                                                let seg_color = Color::hex(
+                                                    SEGMENT_COLORS[i % SEGMENT_COLORS.len()],
+                                                );
+                                                let mut row_style = Style::row()
                                                     .w_fill()
-                                                    .response()
-                                            };
-                                            if desc_resp.focused() || desc_resp.clicked() {
-                                                self.focused_segment = i;
+                                                    .gap(6)
+                                                    .p(4)
+                                                    .rounded(6);
+                                                if is_focused {
+                                                    row_style = row_style
+                                                        .bg(theme.muted)
+                                                        .border(1, theme.border);
+                                                }
+
+                                                ui.key(("seg", entry_id, i), |ui| {
+                                                    let ((), row_resp) = ui
+                                                        .container(row_style)
+                                                        .children_with_response(|ui| {
+                                                            ui.canvas(8, 20).paint(move |p| {
+                                                                p.rounded(
+                                                                    Rect::new(0.0, 4.0, 6.0, 12.0),
+                                                                    3.0,
+                                                                    seg_color,
+                                                                );
+                                                            });
+                                                            ui.badge(seg_range);
+
+                                                            let desc_resp = {
+                                                                let entry =
+                                                                    &mut self.queue[self.selected];
+                                                                ui.text_input(
+                                                                    &mut entry.segment_descriptions
+                                                                        [i],
+                                                                )
+                                                                .placeholder(format!(
+                                                                    "第 {} 段活动",
+                                                                    i + 1
+                                                                ))
+                                                                .w_fill()
+                                                                .response()
+                                                            };
+                                                            if desc_resp.focused()
+                                                                || desc_resp.clicked()
+                                                            {
+                                                                self.focused_segment = i;
+                                                            }
+
+                                                            if show_hours {
+                                                                let mut h_val = (dur / 60) as i32;
+                                                                let mut m_val = (dur % 60) as i32;
+                                                                let max_h =
+                                                                    (total_mins / 60) as i32;
+                                                                let h_resp = ui
+                                                                    .number_input(
+                                                                        &mut h_val,
+                                                                        0..=max_h,
+                                                                    )
+                                                                    .small()
+                                                                    .response();
+                                                                if h_resp.focused()
+                                                                    || h_resp.changed()
+                                                                {
+                                                                    self.focused_segment = i;
+                                                                }
+                                                                ui.text("h")
+                                                                    .text_sm()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    );
+                                                                let m_resp = ui
+                                                                    .number_input(
+                                                                        &mut m_val,
+                                                                        -1..=60,
+                                                                    )
+                                                                    .small()
+                                                                    .response();
+                                                                if m_resp.focused()
+                                                                    || m_resp.changed()
+                                                                {
+                                                                    self.focused_segment = i;
+                                                                }
+                                                                ui.text("m")
+                                                                    .text_sm()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    );
+                                                                if h_resp.changed()
+                                                                    || m_resp.changed()
+                                                                {
+                                                                    set_dur = Some((
+                                                                        i,
+                                                                        (h_val * 60 + m_val) as i64,
+                                                                    ));
+                                                                }
+                                                            } else {
+                                                                let mut m_val = dur as i32;
+                                                                let m_resp = ui
+                                                                    .number_input(
+                                                                        &mut m_val,
+                                                                        1..=total_mins as i32,
+                                                                    )
+                                                                    .small()
+                                                                    .response();
+                                                                if m_resp.focused()
+                                                                    || m_resp.changed()
+                                                                {
+                                                                    self.focused_segment = i;
+                                                                }
+                                                                ui.text("m")
+                                                                    .text_sm()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    );
+                                                                if m_resp.changed() {
+                                                                    set_dur =
+                                                                        Some((i, m_val as i64));
+                                                                }
+                                                            }
+
+                                                            for (delta, label) in [
+                                                                (-15_i64, "-15"),
+                                                                (-5, "-5"),
+                                                                (5, "+5"),
+                                                                (15, "+15"),
+                                                            ] {
+                                                                if ui
+                                                                    .button(label)
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .clicked()
+                                                                {
+                                                                    self.focused_segment = i;
+                                                                    delta_dur = Some((i, delta));
+                                                                }
+                                                            }
+
+                                                            if ui
+                                                                .button("×")
+                                                                .ghost()
+                                                                .small()
+                                                                .clicked()
+                                                            {
+                                                                remove_idx = Some(i);
+                                                            }
+                                                        });
+                                                    if self.scroll_to_segment == Some(i) {
+                                                        self.scroll_to_segment = None;
+                                                        ui.scroll_into_view(&row_resp);
+                                                    }
+                                                });
                                             }
 
-                                            if show_hours {
-                                                let mut h_val = (dur / 60) as i32;
-                                                let mut m_val = (dur % 60) as i32;
-                                                let max_h = (total_mins / 60) as i32;
-                                                let h_resp = ui
-                                                    .number_input(&mut h_val, 0..=max_h)
-                                                    .small()
-                                                    .response();
-                                                if h_resp.focused() || h_resp.changed() {
-                                                    self.focused_segment = i;
+                                            if let Some((idx, new_dur)) = set_dur {
+                                                self.queue[self.selected]
+                                                    .set_segment_duration(idx, new_dur);
+                                            }
+                                            if let Some((idx, delta)) = delta_dur {
+                                                self.queue[self.selected]
+                                                    .adjust_segment_by_delta(idx, delta);
+                                            }
+                                            if let Some(idx) = remove_idx {
+                                                self.queue[self.selected].remove_segment(idx);
+                                                let len = self.queue[self.selected]
+                                                    .segment_descriptions
+                                                    .len();
+                                                if len > 0 {
+                                                    self.focused_segment =
+                                                        self.focused_segment.min(len - 1);
+                                                } else {
+                                                    self.focused_segment = 0;
                                                 }
-                                                ui.text("h")
+                                                self.dragging_handle = None;
+                                            }
+
+                                            ui.container(Style::row().w_fill().justify_between())
+                                                .children(|ui| {
+                                                    if ui
+                                                        .button("+ 添加分段")
+                                                        .outline()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        if let Some(new_idx) =
+                                                            self.queue[self.selected].add_segment()
+                                                        {
+                                                            self.focused_segment = new_idx;
+                                                            self.scroll_to_segment = Some(new_idx);
+                                                        } else {
+                                                            self.status = format!(
+                                                                "最多支持 {MAX_SEGMENTS} 段"
+                                                            );
+                                                        }
+                                                    }
+                                                    ui.text(
+                                                        "Alt+←/→ 调 ±5m · Alt+Shift+←/→ 调 ±15m",
+                                                    )
                                                     .text_sm()
                                                     .text_color(theme.muted_foreground);
-                                                let m_resp = ui
-                                                    .number_input(&mut m_val, -1..=60)
-                                                    .small()
-                                                    .response();
-                                                if m_resp.focused() || m_resp.changed() {
-                                                    self.focused_segment = i;
-                                                }
-                                                ui.text("m")
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground);
-                                                if h_resp.changed() || m_resp.changed() {
-                                                    set_dur = Some((i, (h_val * 60 + m_val) as i64));
-                                                }
-                                            } else {
-                                                let mut m_val = dur as i32;
-                                                let m_resp = ui
-                                                    .number_input(&mut m_val, 1..=total_mins as i32)
-                                                    .small()
-                                                    .response();
-                                                if m_resp.focused() || m_resp.changed() {
-                                                    self.focused_segment = i;
-                                                }
-                                                ui.text("m")
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground);
-                                                if m_resp.changed() {
-                                                    set_dur = Some((i, m_val as i64));
-                                                }
-                                            }
-
-                                            for (delta, label) in
-                                                [(-15_i64, "-15"), (-5, "-5"), (5, "+5"), (15, "+15")]
-                                            {
-                                                if ui.button(label).ghost().small().clicked() {
-                                                    self.focused_segment = i;
-                                                    delta_dur = Some((i, delta));
-                                                }
-                                            }
-
-                                            if ui.button("×").ghost().small().clicked() {
-                                                remove_idx = Some(i);
-                                            }
-                                        });
-                                    });
-                                }
-
-                                if let Some((idx, new_dur)) = set_dur {
-                                    self.queue[self.selected].set_segment_duration(idx, new_dur);
-                                }
-                                if let Some((idx, delta)) = delta_dur {
-                                    self.queue[self.selected].adjust_segment_by_delta(idx, delta);
-                                }
-                                if let Some(idx) = remove_idx {
-                                    self.queue[self.selected].remove_segment(idx);
-                                    let len = self.queue[self.selected].segment_descriptions.len();
-                                    if len > 0 {
-                                        self.focused_segment = self.focused_segment.min(len - 1);
-                                    } else {
-                                        self.focused_segment = 0;
-                                    }
-                                    self.dragging_handle = None;
-                                }
-
-                                ui.container(Style::row().w_fill().justify_between())
-                                    .children(|ui| {
-                                        if ui.button("+ 添加分段").outline().small().clicked() {
-                                            if let Some(new_idx) =
-                                                self.queue[self.selected].add_segment()
-                                            {
-                                                self.focused_segment = new_idx;
-                                            } else {
-                                                self.status =
-                                                    format!("最多支持 {MAX_SEGMENTS} 段");
-                                            }
+                                                });
                                         }
-                                        ui.text("Alt+←/→ 调 ±5m · Alt+Shift+←/→ 调 ±15m")
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground);
                                     });
+                            });
+
+                            if submitted_single {
+                                self.submit_current(ui);
+                                return;
                             }
 
-                            ui.spacer();
                             ui.separator();
 
                             // Bottom actions
@@ -1599,5 +1988,465 @@ mod tests {
         // Removing when 2 segments remain exits split mode
         entry.remove_segment(0);
         assert!(!entry.split_mode);
+    }
+
+    #[test]
+    fn right_panel_scrolls_when_split_content_overflows() {
+        let mut entry = sample_entry(300);
+        assert!(entry.enter_split());
+        for _ in 0..3 {
+            assert!(entry.add_segment().is_some());
+        }
+        assert_eq!(entry.segment_durations().len(), MAX_SEGMENTS);
+
+        let config = Config {
+            presets: (1..=9).map(|i| format!("预设活动{i}")).collect(),
+            ..Default::default()
+        };
+        let seen_path = std::env::temp_dir().join(format!(
+            "aw-afk-prompt-scroll-test-{}.json",
+            std::process::id()
+        ));
+        let mut app = PromptUiApp {
+            config: config.clone(),
+            client: AwClient::new(&config.server_url),
+            seen_store: SeenStore::load(seen_path),
+            prompt_bucket: "aw-watcher-afk-prompt_test".into(),
+            queue: vec![entry],
+            next_entry_id: 2,
+            selected: 0,
+            focused_segment: 0,
+            dragging_handle: None,
+            snap_minutes: 1,
+            history: Vec::new(),
+            history_cursor: None,
+            scroll_to_selected: false,
+            scroll_to_segment: None,
+            status: String::new(),
+            dark_mode: true,
+            dry_run: true,
+            snoozed: false,
+            auto_closing: false,
+            observed_active: true,
+            last_window_focused: true,
+            last_interaction: Instant::now(),
+            afk_auto_close_grace: StdDuration::from_secs(AFK_AUTO_CLOSE_GRACE_SECS),
+            sync_worker: None,
+            _lock: None,
+        };
+
+        for (w, h) in [(920.0_f32, 520.0_f32), (760.0_f32, 440.0_f32)] {
+            let mut target = cpui::Offscreen::new(w, h, 1.0).expect("offscreen");
+            let mut ctx = cpui::Context::new({
+                let mut t = cpui::Theme::dark();
+                t.motion = 0.0;
+                t
+            });
+            ctx.frame(&mut target, &mut app);
+
+            // Settle hover at a point inside the right editor panel.
+            let right_pt = (w - 180.0, h * 0.5);
+            ctx.input.pointer = Some(right_pt);
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let before = target.snapshot().pixels.clone();
+
+            // Scroll downward inside the right editor panel.
+            ctx.input.pointer = Some(right_pt);
+            ctx.input.scroll = 160.0;
+            let out_down = ctx.frame(&mut target, &mut app);
+            let after_down = target.snapshot().pixels.clone();
+
+            assert!(
+                out_down.damaged > 0.0 && before != after_down,
+                "right panel at {w}x{h} did not scroll down when split content overflowed"
+            );
+
+            // Scroll back upward to top and confirm it returns to the initial frame.
+            ctx.input.pointer = Some(right_pt);
+            ctx.input.scroll = -160.0;
+            let out_up = ctx.frame(&mut target, &mut app);
+            let after_up = target.snapshot().pixels.clone();
+
+            assert!(
+                out_up.damaged > 0.0 && after_up == before,
+                "right panel at {w}x{h} did not scroll back up cleanly"
+            );
+        }
+    }
+
+    struct MockAwServer {
+        base_url: String,
+        afk_events: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        prompt_events: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MockAwServer {
+        fn start(initial_afk: Vec<serde_json::Value>) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock aw");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("local addr");
+            let afk_events = Arc::new(Mutex::new(initial_afk));
+            let prompt_events: Arc<Mutex<Vec<serde_json::Value>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let afk_c = Arc::clone(&afk_events);
+            let prompt_c = Arc::clone(&prompt_events);
+            let stop_c = Arc::clone(&shutdown);
+            let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+            let prompt_bucket = format!("aw-watcher-afk-prompt_{hostname}");
+
+            std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = vec![0u8; 16384];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                continue;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or("GET");
+                            let target = parts.next().unwrap_or("/");
+                            let path = target.split('?').next().unwrap_or(target);
+
+                            let body = if path == "/api/0/buckets/" {
+                                serde_json::json!({
+                                    "aw-watcher-afk_mock": { "id": "aw-watcher-afk_mock" },
+                                    prompt_bucket.clone(): { "id": prompt_bucket.clone() },
+                                })
+                                .to_string()
+                            } else if path == "/api/0/buckets/aw-watcher-afk_mock/events" {
+                                serde_json::to_string(&*afk_c.lock().unwrap()).unwrap()
+                            } else if path == format!("/api/0/buckets/{prompt_bucket}/events") {
+                                if method == "POST" {
+                                    if let Some((_, payload)) = req.split_once("\r\n\r\n")
+                                        && let Ok(mut posted) =
+                                            serde_json::from_str::<Vec<serde_json::Value>>(payload)
+                                    {
+                                        prompt_c.lock().unwrap().append(&mut posted);
+                                    }
+                                    "[]".to_string()
+                                } else {
+                                    serde_json::to_string(&*prompt_c.lock().unwrap()).unwrap()
+                                }
+                            } else {
+                                "[]".to_string()
+                            };
+
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                afk_events,
+                prompt_events,
+                shutdown,
+            }
+        }
+    }
+
+    impl Drop for MockAwServer {
+        fn drop(&mut self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn mock_status_json(ts: DateTime<Utc>, dur: f64, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "timestamp": ts.to_rfc3339(),
+            "duration": dur,
+            "data": { "status": status }
+        })
+    }
+
+    #[test]
+    fn stale_open_ui_refreshes_on_focus_and_preserves_unsaved_draft() {
+        let now = Utc::now();
+        // T1: 1 unfilled gap (9h10m ago .. 9h02m ago), followed by brief not-afk return.
+        let t_base = now - Duration::hours(10);
+        let initial_events = vec![
+            mock_status_json(t_base, 300.0, "not-afk"),
+            mock_status_json(t_base + Duration::minutes(5), 480.0, "afk"), // 8m gap #1
+            mock_status_json(t_base + Duration::minutes(13), 10.0, "not-afk"),
+        ];
+        let server = MockAwServer::start(initial_events);
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seen_path = std::env::temp_dir().join(format!("aw-afk-prompt-seen-focus-{uniq}.json"));
+        let snooze_path = std::env::temp_dir().join(format!("aw-afk-prompt-snooze-focus-{uniq}"));
+
+        let config = Config {
+            server_url: server.base_url.clone(),
+            enable_lid_events: false,
+            seen_events_path: Some(seen_path.clone()),
+            snooze_file_path: Some(snooze_path.clone()),
+            ..Default::default()
+        };
+
+        let mut app = PromptUiApp::init(config, false, None).expect("init app");
+        assert_eq!(app.queue.len(), 1, "starts with 1 gap from last night");
+        app.queue[0].message = "未提交草稿".into();
+
+        // Overnight: two more AFK gaps occur and user returns at `now - 1m`.
+        {
+            let mut evs = server.afk_events.lock().unwrap();
+            evs.push(mock_status_json(
+                t_base + Duration::minutes(14),
+                360.0,
+                "afk",
+            )); // 6m gap #2
+            evs.push(mock_status_json(
+                t_base + Duration::minutes(20),
+                5.0,
+                "not-afk",
+            ));
+            evs.push(mock_status_json(
+                t_base + Duration::minutes(21),
+                (Duration::hours(9) + Duration::minutes(30)).num_seconds() as f64,
+                "afk",
+            )); // overnight gap #3
+            evs.push(mock_status_json(
+                now - Duration::minutes(1),
+                60.0,
+                "not-afk",
+            ));
+        }
+
+        // Next morning: window loses/regains focus -> should refresh and show all 3 gaps!
+        let mut target = cpui::Offscreen::new(920.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new({
+            let mut t = cpui::Theme::dark();
+            t.motion = 0.0;
+            t
+        });
+        ctx.set_keymap(build_keymap(None));
+        ctx.set_window_focused(false);
+        ctx.frame(&mut target, &mut app);
+        ctx.set_window_focused(true);
+        ctx.frame(&mut target, &mut app);
+
+        let deadline = Instant::now() + StdDuration::from_millis(500);
+        while app.queue.len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(StdDuration::from_millis(20));
+            ctx.frame(&mut target, &mut app);
+        }
+
+        assert_eq!(
+            app.queue.len(),
+            3,
+            "next-day focus should refresh stale UI queue to show all 3 pending gaps"
+        );
+        assert_eq!(
+            app.queue[app.selected].message, "未提交草稿",
+            "refreshing queue must preserve unsaved draft and selection"
+        );
+
+        let _ = std::fs::remove_file(&seen_path);
+        let _ = std::fs::remove_file(&snooze_path);
+    }
+
+    #[test]
+    fn resolving_last_item_loads_newly_arrived_gaps_instead_of_quitting() {
+        let now = Utc::now();
+        let t_base = now - Duration::hours(10);
+        let initial_events = vec![
+            mock_status_json(t_base, 300.0, "not-afk"),
+            mock_status_json(t_base + Duration::minutes(5), 480.0, "afk"), // gap #1
+            mock_status_json(t_base + Duration::minutes(13), 10.0, "not-afk"),
+        ];
+        let server = MockAwServer::start(initial_events);
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seen_path = std::env::temp_dir().join(format!("aw-afk-prompt-seen-submit-{uniq}.json"));
+        let snooze_path = std::env::temp_dir().join(format!("aw-afk-prompt-snooze-submit-{uniq}"));
+
+        let config = Config {
+            server_url: server.base_url.clone(),
+            enable_lid_events: false,
+            poll_interval_seconds: 60,
+            seen_events_path: Some(seen_path.clone()),
+            snooze_file_path: Some(snooze_path.clone()),
+            ..Default::default()
+        };
+
+        let mut app = PromptUiApp::init(config, false, None).expect("init app");
+        assert_eq!(app.queue.len(), 1);
+        app.queue[0].message = "休息".into();
+
+        // Two more gaps appear on server before user submits gap #1.
+        {
+            let mut evs = server.afk_events.lock().unwrap();
+            evs.push(mock_status_json(
+                t_base + Duration::minutes(14),
+                360.0,
+                "afk",
+            )); // gap #2
+            evs.push(mock_status_json(
+                t_base + Duration::minutes(20),
+                5.0,
+                "not-afk",
+            ));
+            evs.push(mock_status_json(
+                t_base + Duration::minutes(21),
+                (Duration::hours(9) + Duration::minutes(30)).num_seconds() as f64,
+                "afk",
+            )); // gap #3
+            evs.push(mock_status_json(
+                now - Duration::minutes(1),
+                60.0,
+                "not-afk",
+            ));
+        }
+
+        let mut target = cpui::Offscreen::new(920.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new({
+            let mut t = cpui::Theme::dark();
+            t.motion = 0.0;
+            t
+        });
+        ctx.set_keymap(build_keymap(None));
+        ctx.frame(&mut target, &mut app);
+
+        // Submit gap #1 via Ctrl+Enter.
+        ctx.input
+            .push_shortcut(cpui::Shortcut::parse("ctrl-enter").unwrap());
+        let out = ctx.frame(&mut target, &mut app);
+
+        assert!(
+            !out.quit,
+            "UI must stay open when additional unfilled gaps exist on server"
+        );
+        assert_eq!(app.queue.len(), 2, "remaining 2 gaps should be loaded");
+        assert_eq!(
+            server.prompt_events.lock().unwrap().len(),
+            1,
+            "first gap should have been posted to aw-server"
+        );
+
+        let _ = std::fs::remove_file(&seen_path);
+        let _ = std::fs::remove_file(&snooze_path);
+    }
+
+    #[test]
+    fn unanswered_ui_auto_closes_when_afk_without_snoozing_unless_edited() {
+        let now = Utc::now();
+        let initial_events = vec![
+            mock_status_json(now - Duration::minutes(20), 300.0, "not-afk"),
+            mock_status_json(now - Duration::minutes(15), 480.0, "afk"),
+            mock_status_json(now - Duration::minutes(1), 60.0, "not-afk"),
+        ];
+        let server = MockAwServer::start(initial_events);
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seen_path = std::env::temp_dir().join(format!("aw-afk-prompt-seen-afk-{uniq}.json"));
+        let snooze_path = std::env::temp_dir().join(format!("aw-afk-prompt-snooze-afk-{uniq}"));
+
+        let config = Config {
+            server_url: server.base_url.clone(),
+            enable_lid_events: false,
+            poll_interval_seconds: 60,
+            seen_events_path: Some(seen_path.clone()),
+            snooze_file_path: Some(snooze_path.clone()),
+            ..Default::default()
+        };
+
+        // Case A: unsaved draft prevents auto-close when user goes AFK.
+        let mut app_edited = PromptUiApp::init(config.clone(), false, None).expect("init edited");
+        app_edited.afk_auto_close_grace = StdDuration::ZERO;
+        app_edited.queue[0].message = "草稿".into();
+
+        // Server transitions to AFK.
+        {
+            let mut evs = server.afk_events.lock().unwrap();
+            evs.push(mock_status_json(now, 180.0, "afk"));
+        }
+
+        let mut target = cpui::Offscreen::new(920.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new({
+            let mut t = cpui::Theme::dark();
+            t.motion = 0.0;
+            t
+        });
+        ctx.set_window_focused(false);
+        ctx.frame(&mut target, &mut app_edited);
+        ctx.set_window_focused(true);
+        let mut out_edited = ctx.frame(&mut target, &mut app_edited);
+        let deadline = Instant::now() + StdDuration::from_millis(250);
+        while !out_edited.quit && Instant::now() < deadline {
+            std::thread::sleep(StdDuration::from_millis(20));
+            out_edited = ctx.frame(&mut target, &mut app_edited);
+        }
+        assert!(
+            !out_edited.quit,
+            "UI with unsaved edits must not auto-close on AFK"
+        );
+
+        // Case B: untouched unanswered UI auto-closes on AFK without writing snooze file.
+        let mut app_idle = PromptUiApp::init(config, false, None).expect("init idle");
+        app_idle.observed_active = true;
+        app_idle.afk_auto_close_grace = StdDuration::ZERO;
+
+        let mut ctx2 = cpui::Context::new({
+            let mut t = cpui::Theme::dark();
+            t.motion = 0.0;
+            t
+        });
+        ctx2.set_window_focused(false);
+        ctx2.frame(&mut target, &mut app_idle);
+        ctx2.set_window_focused(true);
+        let mut out_idle = ctx2.frame(&mut target, &mut app_idle);
+        let deadline = Instant::now() + StdDuration::from_millis(500);
+        while !out_idle.quit && Instant::now() < deadline {
+            std::thread::sleep(StdDuration::from_millis(20));
+            out_idle = ctx2.frame(&mut target, &mut app_idle);
+        }
+        assert!(
+            out_idle.quit,
+            "untouched UI should auto-close when user becomes AFK"
+        );
+        assert!(
+            !snooze_path.exists(),
+            "AFK auto-close must not write a snooze file"
+        );
+
+        let _ = std::fs::remove_file(&seen_path);
+        let _ = std::fs::remove_file(&snooze_path);
     }
 }

@@ -35,17 +35,24 @@ pub fn filter_lid_events_for_presence(lid_events: Vec<AwEvent>) -> Vec<AwEvent> 
 
 pub fn is_currently_afk(
     sorted_events: &[AwEvent],
+    window_events: &[AwEvent],
     now: DateTime<Utc>,
     presence_timeout_secs: f64,
 ) -> bool {
-    let Some(mut most_recent) = sorted_events.last() else {
+    let returned_ts = confirmed_return_timestamp(sorted_events, window_events);
+    let effective: Vec<&AwEvent> = sorted_events
+        .iter()
+        .filter(|e| e.is_afk() || e.duration > 0.0 || Some(e.timestamp) == returned_ts)
+        .collect();
+    let Some(mut most_recent) = effective.last().copied() else {
         return false;
     };
     if most_recent.is_afk() {
         let afk_end = most_recent.end();
         let margin = afk_end + Duration::seconds(OUTLIVED_MARGIN_SECS);
-        let later = sorted_events
+        let later = effective
             .iter()
+            .copied()
             .filter(|e| !e.is_afk() && e.end() > margin)
             .max_by_key(|e| e.end());
         match later {
@@ -287,7 +294,26 @@ pub fn scan_unfilled_gaps(
     }
     all_events.sort_by_key(|e| e.timestamp);
 
-    let currently_afk = is_currently_afk(&all_events, now, config.presence_timeout_seconds);
+    let needs_window_for_return = all_events
+        .last()
+        .is_some_and(|e| !e.is_afk() && e.duration <= 0.0);
+    let mut cached_window_events = if needs_window_for_return {
+        Some(match &buckets.window_bucket {
+            Some(wb) => client
+                .get_events(wb, 2000, Some(backfill_start))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        })
+    } else {
+        None
+    };
+
+    let currently_afk = is_currently_afk(
+        &all_events,
+        cached_window_events.as_deref().unwrap_or(&[]),
+        now,
+        config.presence_timeout_seconds,
+    );
 
     let recent_prompt_events = client
         .get_events(&buckets.prompt_bucket, 200, None)
@@ -320,11 +346,14 @@ pub fn scan_unfilled_gaps(
         });
     }
 
-    let window_events = match &buckets.window_bucket {
-        Some(wb) => client
-            .get_events(wb, 2000, Some(backfill_start))
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let window_events = match cached_window_events.take() {
+        Some(events) => events,
+        None => match &buckets.window_bucket {
+            Some(wb) => client
+                .get_events(wb, 2000, Some(backfill_start))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        },
     };
 
     let gaps = compute_unseen_gaps(
@@ -444,8 +473,8 @@ mod tests {
     #[test]
     fn stale_not_afk_counts_as_currently_afk() {
         let events = vec![status_ev(10, 0, 0, 60.0, "not-afk")]; // ends 10:01
-        assert!(!is_currently_afk(&events, ts(10, 3, 0), 300.0));
-        assert!(is_currently_afk(&events, ts(10, 7, 0), 300.0));
+        assert!(!is_currently_afk(&events, &[], ts(10, 3, 0), 300.0));
+        assert!(is_currently_afk(&events, &[], ts(10, 7, 0), 300.0));
     }
 
     #[test]
@@ -459,5 +488,60 @@ mod tests {
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].start, ts(10, 5, 0));
         assert!((gaps[0].duration_secs - 420.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn suspend_resume_zero_duration_return_does_not_emit_partial_gap_list() {
+        let d = |iso: &str| {
+            DateTime::parse_from_rfc3339(iso)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let ev = |iso: &str, dur: f64, status: &str| AwEvent {
+            id: None,
+            timestamp: d(iso),
+            duration: dur,
+            data: json!({ "status": status }),
+        };
+        let events = vec![
+            ev("2026-12-22T14:24:18Z", 8.1, "not-afk"),
+            ev("2026-12-22T14:24:26Z", 320.1, "afk"),
+            ev("2026-12-22T14:29:46Z", 0.1, "not-afk"),
+            ev("2026-12-22T14:29:46Z", 24270.9, "afk"),
+            ev("2026-12-22T21:14:17Z", 0.0, "not-afk"),
+            ev("2026-12-22T21:14:31Z", 7613.5, "system-afk"),
+            // Just resumed from suspend: awatcher posted initial 0.0s not-afk heartbeat,
+            // no window switch event yet.
+            ev("2026-12-22T23:19:24Z", 0.0, "not-afk"),
+        ];
+        let now = d("2026-12-22T23:21:25Z");
+        let currently_afk = is_currently_afk(&events, &[], now, 300.0);
+        let gaps = compute_unseen_gaps(&events, &[], &[], 300.0, 0.0);
+
+        // Before return is confirmed (0.0s not-afk after system-afk, no window event yet),
+        // is_currently_afk must stay true instead of launching with a partial gap list.
+        assert!(
+            currently_afk || gaps.len() == 2,
+            "daemon would launch with partial gaps (currently_afk={currently_afk}, gaps={gaps:?})"
+        );
+        assert!(currently_afk);
+
+        // Once a window event confirms return, both the older gap and the overnight gap appear.
+        let windows = vec![AwEvent {
+            id: None,
+            timestamp: d("2026-12-22T23:21:25Z"),
+            duration: 1.0,
+            data: json!({ "app": "firefox", "title": "docs" }),
+        }];
+        assert!(!is_currently_afk(&events, &windows, now, 300.0));
+        let gaps_with_win = compute_unseen_gaps(&events, &windows, &[], 300.0, 0.0);
+        assert_eq!(gaps_with_win.len(), 2);
+
+        // Alternatively, once the next heartbeat extends duration > 0.0, both gaps appear.
+        let mut extended = events;
+        extended.last_mut().unwrap().duration = 4.0;
+        assert!(!is_currently_afk(&extended, &[], now, 300.0));
+        let gaps_extended = compute_unseen_gaps(&extended, &[], &[], 300.0, 0.0);
+        assert_eq!(gaps_extended.len(), 2);
     }
 }
