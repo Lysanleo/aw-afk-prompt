@@ -4,6 +4,8 @@
   makeWrapper,
   pkg-config,
   fontconfig,
+  dejavu_fonts,
+  makeFontsConf,
   wayland,
   libxkbcommon,
   libnotify,
@@ -43,6 +45,12 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     fontconfig
   ];
+
+  preCheck = ''
+    export LD_LIBRARY_PATH="${lib.makeLibraryPath [ fontconfig.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export FONTCONFIG_FILE="${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}"
+    export XDG_CACHE_HOME="$TMPDIR/cache"
+  '';
 
   postFixup = ''
     wrapProgram "$out/bin/aw-afk-prompt" \
